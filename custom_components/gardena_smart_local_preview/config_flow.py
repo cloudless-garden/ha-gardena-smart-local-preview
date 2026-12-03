@@ -5,6 +5,7 @@
 import asyncio
 import logging
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import aiohttp
@@ -13,6 +14,7 @@ from gardena_smart_local_api.client import (
     AuthenticationError,
     GatewayClient,
     fetch_certificate,
+    fingerprint_from_certificate,
     hostname_from_certificate,
 )
 from homeassistant.config_entries import (
@@ -30,7 +32,7 @@ from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 from homeassistant.helpers.typing import ConfigType
 from yarl import URL
 
-from .const import DEFAULT_PORT, DOMAIN
+from .const import CONF_FINGERPRINT, DEFAULT_PORT, DOMAIN
 from .coordinator import GardenaSmartLocalCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -60,27 +62,37 @@ class GardenaSmartLocalConfigFlow(ConfigFlow, domain=DOMAIN):
 
         if user_input is not None:
             host = user_input[CONF_HOST]
-            unique_id = (
-                await async_extract_hostname_from_cert(host, user_input[CONF_PORT])
-                or host
-            )
-            await self.async_set_unique_id(unique_id)
-            self._abort_if_unique_id_configured()
-            # An entry added the other way round (zeroconf vs. manual), or one
-            # created before the gateway certificate carried its name, uses the
-            # host as its unique_id, so also match on host.
-            self._async_abort_entries_match({CONF_HOST: host})
-
-            error = await _async_try_connect(
-                self.hass,
-                host,
-                user_input[CONF_PORT],
-                user_input[CONF_PASSWORD],
-            )
-            if error:
-                errors["base"] = error
+            port = user_input[CONF_PORT]
+            if not _is_valid_host(host, port):
+                errors["base"] = "invalid_host"
+            elif (certificate := await async_read_certificate(host, port)) is None:
+                errors["base"] = "cannot_connect"
             else:
-                return self.async_create_entry(title=unique_id, data=user_input)
+                unique_id = certificate.hostname or host
+                await self.async_set_unique_id(unique_id)
+                self._abort_if_unique_id_configured()
+                # An entry added the other way round (zeroconf vs. manual), or
+                # one created before the gateway certificate carried its name,
+                # uses the host as its unique_id, so also match on host.
+                self._async_abort_entries_match({CONF_HOST: host})
+
+                error = await _async_try_connect(
+                    self.hass,
+                    host,
+                    port,
+                    user_input[CONF_PASSWORD],
+                    certificate.fingerprint,
+                )
+                if error:
+                    errors["base"] = error
+                else:
+                    return self.async_create_entry(
+                        title=unique_id,
+                        data={
+                            **user_input,
+                            CONF_FINGERPRINT: certificate.fingerprint,
+                        },
+                    )
 
         return self.async_show_form(
             step_id="user",
@@ -119,18 +131,18 @@ class GardenaSmartLocalConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            error = await _async_try_connect(
+            result = await _async_pin_and_connect(
                 self.hass,
                 user_input[CONF_HOST],
                 user_input[CONF_PORT],
                 user_input.get(CONF_PASSWORD, ""),
             )
-            if error:
-                errors["base"] = error
+            if isinstance(result, str):
+                errors["base"] = result
             else:
                 return self.async_create_entry(
                     title=self.context["title_placeholders"]["name"],
-                    data=user_input,
+                    data={**user_input, CONF_FINGERPRINT: result.fingerprint},
                 )
 
         return self.async_show_form(
@@ -165,6 +177,7 @@ class GardenaSmartLocalConfigFlow(ConfigFlow, domain=DOMAIN):
                 entry.data[CONF_HOST],
                 entry.data[CONF_PORT],
                 user_input[CONF_PASSWORD],
+                entry.data.get(CONF_FINGERPRINT),
             )
             if error:
                 errors["base"] = error
@@ -191,23 +204,21 @@ class GardenaSmartLocalConfigFlow(ConfigFlow, domain=DOMAIN):
                 # Only a changed host can collide, and only with a different
                 # entry: matching the current one would abort every save.
                 self._async_abort_entries_match({CONF_HOST: user_input[CONF_HOST]})
-            error = await _async_try_connect(
+            # Reconfiguring is how a user trusts a gateway whose certificate
+            # changed, so the fingerprint is read and pinned again here.
+            result = await _async_pin_and_connect(
                 self.hass,
                 user_input[CONF_HOST],
                 user_input[CONF_PORT],
                 user_input.get(CONF_PASSWORD, ""),
             )
-            if error:
-                errors["base"] = error
+            if isinstance(result, str):
+                errors["base"] = result
             else:
-                unique_id = (
-                    await async_extract_hostname_from_cert(
-                        user_input[CONF_HOST], user_input[CONF_PORT]
-                    )
-                    or entry.unique_id
-                )
                 return self.async_update_reload_and_abort(
-                    entry, data=user_input, unique_id=unique_id
+                    entry,
+                    data={**user_input, CONF_FINGERPRINT: result.fingerprint},
+                    unique_id=result.hostname or entry.unique_id,
                 )
 
         return self.async_show_form(
@@ -235,17 +246,50 @@ class GardenaSmartLocalConfigFlow(ConfigFlow, domain=DOMAIN):
         return self.async_create_entry(title="GARDENA smart local", data=import_data)
 
 
-async def _async_try_connect(
-    hass: HomeAssistant, host: str, port: int, password: str
-) -> str | None:
+@dataclass(frozen=True)
+class GatewayCertificate:
+    fingerprint: str
+    hostname: str | None
+
+
+def _is_valid_host(host: str, port: int) -> bool:
     try:
         # yarl rejects a host that is empty or contains spaces/control chars.
         URL.build(scheme="wss", host=host, port=port)
     except ValueError:
         _LOGGER.debug("Invalid host %r", host)
-        return "invalid_host"
+        return False
+    return True
 
-    client = GatewayClient(host, port, password, session=async_get_clientsession(hass))
+
+async def _async_pin_and_connect(
+    hass: HomeAssistant, host: str, port: int, password: str
+) -> GatewayCertificate | str:
+    """Read the gateway certificate and log in, trusting only that certificate.
+
+    Return the certificate, or the error to show.
+    """
+    if not _is_valid_host(host, port):
+        return "invalid_host"
+    certificate = await async_read_certificate(host, port)
+    if certificate is None:
+        return "cannot_connect"
+    error = await _async_try_connect(
+        hass, host, port, password, certificate.fingerprint
+    )
+    return error or certificate
+
+
+async def _async_try_connect(
+    hass: HomeAssistant, host: str, port: int, password: str, fingerprint: str | None
+) -> str | None:
+    client = GatewayClient(
+        host,
+        port,
+        password,
+        session=async_get_clientsession(hass),
+        fingerprint=fingerprint,
+    )
     try:
         # The client's own timeout also covers a discovery, which this probe
         # never runs, so an unreachable host would wait much longer than needed.
@@ -264,14 +308,19 @@ async def _async_try_connect(
     return None
 
 
-async def async_extract_hostname_from_cert(host: str, port: int) -> str | None:
-    """Return the hostname taken from its TLS certificate.
+async def async_read_certificate(host: str, port: int) -> GatewayCertificate | None:
+    """Return the fingerprint and hostname of the gateway's TLS certificate.
 
-    The gateway certificate lists its mDNS hostname (``GARDENA-xxxxxx.local``) as a
+    The gateway uses a self-signed certificate, so it is trusted on first use:
+    the SHA-256 fingerprint read here is stored in the config entry and every
+    later connection must present the same certificate.
+
+    The certificate lists the gateway's mDNS hostname (``GARDENA-xxxxxx.local``) as a
     DNS name in the subjectAltName. That name is derived from the gateway's MAC address
     and survives a certificate regeneration, which makes it a stable unique_id
-    that a manual and a discovered flow agree on. Return ``None`` when the
-    gateway is unreachable or runs firmware whose certificate has no such name.
+    that a manual and a discovered flow agree on. The hostname is ``None`` for
+    firmware whose certificate has no such name. Return ``None`` when the
+    gateway is unreachable.
     """
     try:
         certificate = await fetch_certificate(host, port)
@@ -279,7 +328,10 @@ async def async_extract_hostname_from_cert(host: str, port: int) -> str | None:
         _LOGGER.debug("Could not read the certificate of %s:%s", host, port)
         return None
 
-    return hostname_from_certificate(certificate)
+    return GatewayCertificate(
+        fingerprint=fingerprint_from_certificate(certificate),
+        hostname=hostname_from_certificate(certificate),
+    )
 
 
 class GardenaInclusionSubentryFlow(ConfigSubentryFlow):

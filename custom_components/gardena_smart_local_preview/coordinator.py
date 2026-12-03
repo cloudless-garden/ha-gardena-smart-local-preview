@@ -56,6 +56,7 @@ class GardenaSmartLocalCoordinator(DataUpdateCoordinator[DeviceMap]):
         host: str,
         port: int,
         password: str,
+        fingerprint: str | None,
     ) -> None:
         super().__init__(
             hass,
@@ -73,6 +74,7 @@ class GardenaSmartLocalCoordinator(DataUpdateCoordinator[DeviceMap]):
             port,
             password,
             session=async_get_clientsession(hass),
+            fingerprint=fingerprint,
             on_connect=self._async_on_connect,
             on_event=self._async_on_event,
             on_disconnect=self._on_disconnect,

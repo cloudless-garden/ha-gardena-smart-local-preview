@@ -5,6 +5,7 @@
 import logging
 from types import MappingProxyType
 
+import aiohttp
 import homeassistant.helpers.config_validation as cv
 import voluptuous as vol
 from gardena_smart_local_api.client import AuthenticationError
@@ -23,12 +24,16 @@ from homeassistant.const import (
     Platform,
 )
 from homeassistant.core import HomeAssistant, callback
-from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    ConfigEntryError,
+    ConfigEntryNotReady,
+)
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from . import config_flow as config_flow
-from .const import DEFAULT_PORT, DOMAIN
+from .const import CONF_FINGERPRINT, DEFAULT_PORT, DOMAIN
 from .coordinator import GardenaSmartLocalCoordinator
 
 PLATFORMS: list[Platform] = [
@@ -91,10 +96,13 @@ async def _async_migrate_unique_id(hass: HomeAssistant, entry: ConfigEntry) -> N
     gateway reports its name, such an entry would no longer match its own
     discovery and could be added a second time.
     """
-    hostname = await config_flow.async_extract_hostname_from_cert(
+    certificate = await config_flow.async_read_certificate(
         entry.data[CONF_HOST], entry.data[CONF_PORT]
     )
-    if hostname is None or hostname == entry.unique_id:
+    if certificate is None or certificate.hostname is None:
+        return
+    hostname = certificate.hostname
+    if hostname == entry.unique_id:
         return
 
     issue_id = f"duplicate_gateway_{entry.entry_id}"
@@ -135,13 +143,36 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     return True
 
 
+async def _async_pin_certificate(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Trust the current certificate of a gateway set up before pinning.
+
+    Entries created before the integration pinned the certificate, and entries
+    imported from YAML, have no fingerprint yet.
+    """
+    if CONF_FINGERPRINT in entry.data:
+        return
+    certificate = await config_flow.async_read_certificate(
+        entry.data[CONF_HOST], entry.data[CONF_PORT]
+    )
+    if certificate is None:
+        raise ConfigEntryNotReady(
+            f"Could not read the certificate of the GARDENA smart Gateway at "
+            f"{entry.data[CONF_HOST]}:{entry.data[CONF_PORT]}"
+        )
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_FINGERPRINT: certificate.fingerprint}
+    )
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    await _async_pin_certificate(hass, entry)
     coordinator = GardenaSmartLocalCoordinator(
         hass,
         entry,
         host=entry.data[CONF_HOST],
         port=entry.data[CONF_PORT],
         password=entry.data[CONF_PASSWORD],
+        fingerprint=entry.data[CONF_FINGERPRINT],
     )
     try:
         await coordinator.async_connect()
@@ -150,6 +181,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if isinstance(err, AuthenticationError):
             raise ConfigEntryAuthFailed(
                 "The GARDENA smart Gateway rejected the configured password"
+            ) from err
+        if isinstance(err, aiohttp.ServerFingerprintMismatch):
+            raise ConfigEntryError(
+                "The certificate of the GARDENA smart Gateway changed. Reconfigure "
+                "the integration to trust the new certificate"
             ) from err
         raise ConfigEntryNotReady(
             f"Could not connect to GARDENA smart Gateway at {coordinator.uri}"

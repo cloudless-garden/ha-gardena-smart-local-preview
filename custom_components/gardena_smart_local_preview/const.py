@@ -5,6 +5,9 @@
 DOMAIN = "gardena_smart_local_preview"
 
 DEFAULT_PORT = 8443
+
+# Entry data key holding the SHA-256 fingerprint of the gateway certificate
+CONF_FINGERPRINT = "fingerprint"
 DEFAULT_VALVE_DURATION_MINUTES = 30
 DEFAULT_POWER_DURATION_MINUTES = 30
 DEFAULT_PUMP_DURATION_MINUTES = 30
