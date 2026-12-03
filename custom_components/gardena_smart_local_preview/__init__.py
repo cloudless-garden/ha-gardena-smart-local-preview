@@ -13,6 +13,7 @@ from homeassistant.config_entries import (
     SOURCE_IMPORT,
     ConfigEntry,
     ConfigEntryChange,
+    ConfigEntryState,
     ConfigSubentry,
 )
 from homeassistant.const import (
@@ -28,7 +29,12 @@ from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 
 from . import config_flow as config_flow
-from .const import DEFAULT_PORT, DOMAIN
+from .const import (
+    CONF_KNOWN_DEVICES,
+    CONF_PENDING_EXCLUSIONS,
+    DEFAULT_PORT,
+    DOMAIN,
+)
 from .coordinator import GardenaSmartLocalCoordinator
 
 PLATFORMS: list[Platform] = [
@@ -83,6 +89,79 @@ async def _async_exclude_and_report_failure(
     )
 
 
+def _device_ids(entry: ConfigEntry) -> list[str]:
+    device_ids = []
+    for subentry in entry.subentries.values():
+        if "device_id" in subentry.data:
+            device_ids.append(subentry.data["device_id"])
+    return sorted(device_ids)
+
+
+@callback
+def _async_exclude_devices_removed_since_last_check(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> None:
+    """Exclude the devices whose subentry is gone since the last check.
+
+    The devices are stored in the entry, so a subentry deleted while the
+    integration is not set up, for example because the entry is disabled,
+    is noticed on the next setup.
+    """
+    known = entry.data.get(CONF_KNOWN_DEVICES, [])
+    current = _device_ids(entry)
+    if known == current:
+        return
+    hass.config_entries.async_update_entry(
+        entry, data={**entry.data, CONF_KNOWN_DEVICES: current}
+    )
+    for device_id in known:
+        if device_id not in current:
+            _async_exclude_removed_device(hass, entry, device_id)
+
+
+@callback
+def _async_exclude_removed_device(
+    hass: HomeAssistant, entry: ConfigEntry, device_id: str
+) -> None:
+    # The removal is stored before anything is sent, so an exclusion that has
+    # to wait for the gateway, or that an unload interrupts, runs on the next
+    # setup. Until then the device must not get a new subentry from discovery.
+    pending = entry.data.get(CONF_PENDING_EXCLUSIONS, [])
+    if device_id not in pending:
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_PENDING_EXCLUSIONS: [*pending, device_id]}
+        )
+    if entry.state is ConfigEntryState.LOADED:
+        entry.async_create_background_task(
+            hass,
+            _async_exclude_pending_device(hass, entry, device_id),
+            f"gardena_exclude_{device_id}",
+        )
+
+
+async def _async_exclude_pending_device(
+    hass: HomeAssistant, entry: ConfigEntry, device_id: str
+) -> None:
+    coordinator: GardenaSmartLocalCoordinator = entry.runtime_data
+    await _async_exclude_and_report_failure(hass, coordinator, device_id)
+    # A failure is reported like any other one: the device is still paired,
+    # so the next discovery brings back its subentry and the user can remove
+    # it again.
+    pending = list(entry.data.get(CONF_PENDING_EXCLUSIONS, []))
+    if device_id in pending:
+        pending.remove(device_id)
+        hass.config_entries.async_update_entry(
+            entry, data={**entry.data, CONF_PENDING_EXCLUSIONS: pending}
+        )
+
+
+async def _async_exclude_pending_devices(
+    hass: HomeAssistant, entry: ConfigEntry
+) -> None:
+    for device_id in list(entry.data.get(CONF_PENDING_EXCLUSIONS, [])):
+        await _async_exclude_pending_device(hass, entry, device_id)
+
+
 async def _async_migrate_unique_id(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Move an entry that is still identified by its host to the gateway name.
 
@@ -117,6 +196,14 @@ async def _async_migrate_unique_id(hass: HomeAssistant, entry: ConfigEntry) -> N
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
+    @callback
+    def _on_entry_changed(change_type: ConfigEntryChange, entry: ConfigEntry) -> None:
+        if entry.domain != DOMAIN or change_type is ConfigEntryChange.REMOVED:
+            return
+        _async_exclude_devices_removed_since_last_check(hass, entry)
+
+    async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, _on_entry_changed)
+
     if DOMAIN not in config:
         return True
 
@@ -136,6 +223,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    _async_exclude_devices_removed_since_last_check(hass, entry)
     coordinator = GardenaSmartLocalCoordinator(
         hass,
         entry,
@@ -167,12 +255,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     def _ensure_device_subentries() -> None:
         if not coordinator.data:
             return
+        pending = entry.data.get(CONF_PENDING_EXCLUSIONS, [])
         device_ids_with_subentry = set()
         for subentry in entry.subentries.values():
             if "device_id" in subentry.data:
                 device_ids_with_subentry.add(subentry.data["device_id"])
         for device in coordinator.data.values():
-            if device.id not in device_ids_with_subentry:
+            if device.id not in device_ids_with_subentry and device.id not in pending:
                 subentry = ConfigSubentry(
                     data=MappingProxyType({"device_id": device.id}),
                     subentry_type="device",
@@ -188,38 +277,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     entry.async_on_unload(coordinator.async_add_listener(_ensure_device_subentries))
     _ensure_device_subentries()
 
-    known_subentries: dict[str, str] = {
-        sid: se.data["device_id"]
-        for sid, se in entry.subentries.items()
-        if "device_id" in se.data
-    }
-
-    @callback
-    def _on_entry_updated(
-        change_type: ConfigEntryChange, changed_entry: ConfigEntry
-    ) -> None:
-        if (
-            change_type != ConfigEntryChange.UPDATED
-            or changed_entry.entry_id != entry.entry_id
-        ):
-            return
-        current_ids = set(entry.subentries.keys())
-        for subentry_id, device_id in list(known_subentries.items()):
-            if subentry_id not in current_ids:
-                del known_subentries[subentry_id]
-                hass.async_create_background_task(
-                    _async_exclude_and_report_failure(hass, coordinator, device_id),
-                    f"gardena_exclude_{device_id}",
-                )
-        for sid, se in entry.subentries.items():
-            if sid not in known_subentries and "device_id" in se.data:
-                known_subentries[sid] = se.data["device_id"]
-
-    entry.async_on_unload(
-        async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, _on_entry_updated)
-    )
-
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    if entry.data.get(CONF_PENDING_EXCLUSIONS):
+        entry.async_create_background_task(
+            hass,
+            _async_exclude_pending_devices(hass, entry),
+            "gardena_exclude_pending",
+        )
     return True
 
 
