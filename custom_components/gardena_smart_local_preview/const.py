@@ -5,6 +5,11 @@
 DOMAIN = "gardena_smart_local_preview"
 
 DEFAULT_PORT = 8443
+
+# Entry data key holding the device ids that had a subentry at the last check
+CONF_KNOWN_DEVICES = "known_devices"
+# Entry data key holding the device ids removed by the user but not excluded yet
+CONF_PENDING_EXCLUSIONS = "pending_exclusions"
 DEFAULT_VALVE_DURATION_MINUTES = 30
 DEFAULT_POWER_DURATION_MINUTES = 30
 DEFAULT_PUMP_DURATION_MINUTES = 30
