@@ -29,7 +29,7 @@ async def coordinator(hass: HomeAssistant) -> GardenaSmartLocalCoordinator:
     entry = MockConfigEntry(domain=DOMAIN)
     entry.add_to_hass(hass)
     return GardenaSmartLocalCoordinator(
-        hass, entry, "192.168.1.100", 8443, "testpassword"
+        hass, entry, "192.168.1.100", 8443, "testpassword", "AA" * 32
     )
 
 
@@ -118,7 +118,7 @@ async def test_client_is_set_up_for_the_gateway(hass: HomeAssistant) -> None:
         "custom_components.gardena_smart_local_preview.coordinator.GatewayClient"
     ) as client_class:
         coordinator = GardenaSmartLocalCoordinator(
-            hass, entry, "192.168.1.100", 8443, "testpassword"
+            hass, entry, "192.168.1.100", 8443, "testpassword", "AA" * 32
         )
 
     client_class.assert_called_once_with(
@@ -126,6 +126,7 @@ async def test_client_is_set_up_for_the_gateway(hass: HomeAssistant) -> None:
         8443,
         "testpassword",
         session=async_get_clientsession(hass),
+        fingerprint="AA" * 32,
         on_connect=coordinator._async_on_connect,
         on_event=coordinator._async_on_event,
         on_disconnect=coordinator._on_disconnect,

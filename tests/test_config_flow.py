@@ -20,7 +20,14 @@ from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.gardena_smart_local_preview.const import DEFAULT_PORT, DOMAIN
+from custom_components.gardena_smart_local_preview.config_flow import (
+    GatewayCertificate,
+)
+from custom_components.gardena_smart_local_preview.const import (
+    CONF_FINGERPRINT,
+    DEFAULT_PORT,
+    DOMAIN,
+)
 from custom_components.gardena_smart_local_preview.coordinator import (
     IncludableDeviceInfo,
 )
@@ -28,11 +35,14 @@ from custom_components.gardena_smart_local_preview.coordinator import (
 MOCK_HOST = "192.168.1.100"
 MOCK_PORT = DEFAULT_PORT
 MOCK_PASSWORD = "testpassword"
+MOCK_FINGERPRINT = "AA" * 32
 
 PATCH_TRY_CONNECT = (
     "custom_components.gardena_smart_local_preview.config_flow._async_try_connect"
 )
-PATCH_EXTRACT_HOSTNAME_FROM_CERT = "custom_components.gardena_smart_local_preview.config_flow.async_extract_hostname_from_cert"
+PATCH_READ_CERTIFICATE = (
+    "custom_components.gardena_smart_local_preview.config_flow.async_read_certificate"
+)
 PATCH_SETUP_ENTRY = "custom_components.gardena_smart_local_preview.async_setup_entry"
 PATCH_UNLOAD_ENTRY = "custom_components.gardena_smart_local_preview.async_unload_entry"
 
@@ -45,9 +55,12 @@ def mock_setup_entry():
 
 
 @pytest.fixture(autouse=True)
-def mock_extract_hostname_from_cert():
-    """Skip the TLS certificate probe unless a test opts in."""
-    with patch(PATCH_EXTRACT_HOSTNAME_FROM_CERT, return_value=None) as mock:
+def mock_read_certificate():
+    """Skip the TLS certificate probe; the certificate has no gateway name."""
+    with patch(
+        PATCH_READ_CERTIFICATE,
+        return_value=GatewayCertificate(fingerprint=MOCK_FINGERPRINT, hostname=None),
+    ) as mock:
         yield mock
 
 
@@ -91,6 +104,7 @@ async def test_user_flow_success(hass: HomeAssistant, mock_setup_entry) -> None:
         CONF_HOST: MOCK_HOST,
         CONF_PORT: MOCK_PORT,
         CONF_PASSWORD: MOCK_PASSWORD,
+        CONF_FINGERPRINT: MOCK_FINGERPRINT,
     }
 
 
@@ -131,10 +145,12 @@ async def test_user_form_schema_serializes(hass: HomeAssistant) -> None:
 
 
 async def test_user_flow_uses_certificate_hostname(
-    hass: HomeAssistant, mock_setup_entry, mock_extract_hostname_from_cert
+    hass: HomeAssistant, mock_setup_entry, mock_read_certificate
 ) -> None:
     """The hostname from the TLS certificate becomes the unique_id."""
-    mock_extract_hostname_from_cert.return_value = "GARDENA-123456"
+    mock_read_certificate.return_value = GatewayCertificate(
+        fingerprint=MOCK_FINGERPRINT, hostname="GARDENA-123456"
+    )
 
     result = await hass.config_entries.flow.async_init(
         DOMAIN, context={"source": SOURCE_USER}
@@ -168,10 +184,12 @@ async def test_user_flow_falls_back_to_host_without_certificate_name(
 
 
 async def test_user_flow_matches_discovered_entry_by_certificate_id(
-    hass: HomeAssistant, mock_extract_hostname_from_cert
+    hass: HomeAssistant, mock_read_certificate
 ) -> None:
     """A manual entry for an already discovered gateway aborts as duplicate."""
-    mock_extract_hostname_from_cert.return_value = "GARDENA-123456"
+    mock_read_certificate.return_value = GatewayCertificate(
+        fingerprint=MOCK_FINGERPRINT, hostname="GARDENA-123456"
+    )
     MockConfigEntry(
         domain=DOMAIN,
         unique_id="GARDENA-123456",
@@ -409,7 +427,7 @@ async def test_reconfigure_success(hass: HomeAssistant, mock_setup_entry) -> Non
 
 
 async def test_reconfigure_migrates_unique_id_from_certificate(
-    hass: HomeAssistant, mock_setup_entry, mock_extract_hostname_from_cert
+    hass: HomeAssistant, mock_setup_entry, mock_read_certificate
 ) -> None:
     """Reconfiguring a host-based entry adopts the certificate gateway id."""
     entry = MockConfigEntry(
@@ -418,7 +436,9 @@ async def test_reconfigure_migrates_unique_id_from_certificate(
         data={CONF_HOST: MOCK_HOST, CONF_PORT: MOCK_PORT, CONF_PASSWORD: MOCK_PASSWORD},
     )
     entry.add_to_hass(hass)
-    mock_extract_hostname_from_cert.return_value = "GARDENA-123456"
+    mock_read_certificate.return_value = GatewayCertificate(
+        fingerprint=MOCK_FINGERPRINT, hostname="GARDENA-123456"
+    )
 
     result = await entry.start_reconfigure_flow(hass)
     with patch(PATCH_TRY_CONNECT, return_value=None):
@@ -646,6 +666,7 @@ def _reauth_entry() -> MockConfigEntry:
             CONF_HOST: MOCK_HOST,
             CONF_PORT: MOCK_PORT,
             CONF_PASSWORD: MOCK_PASSWORD,
+            CONF_FINGERPRINT: MOCK_FINGERPRINT,
         },
     )
 
@@ -669,7 +690,12 @@ async def test_reauth_success(hass: HomeAssistant) -> None:
     assert result["reason"] == "reauth_successful"
     assert entry.data[CONF_PASSWORD] == "new-password"
     assert entry.data[CONF_HOST] == MOCK_HOST
-    assert try_connect.call_args.args[1:] == (MOCK_HOST, MOCK_PORT, "new-password")
+    assert try_connect.call_args.args[1:] == (
+        MOCK_HOST,
+        MOCK_PORT,
+        "new-password",
+        MOCK_FINGERPRINT,
+    )
 
 
 @pytest.mark.parametrize("error", ["invalid_auth", "cannot_connect", "unknown"])
@@ -697,3 +723,92 @@ async def test_reauth_errors_can_be_recovered(hass: HomeAssistant, error: str) -
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reauth_successful"
     assert entry.data[CONF_PASSWORD] == "right"
+
+
+# ---------------------------------------------------------------------------
+# Certificate pinning
+# ---------------------------------------------------------------------------
+
+
+async def test_user_flow_logs_in_with_the_read_certificate_only(
+    hass: HomeAssistant, mock_setup_entry
+) -> None:
+    """The login trusts only the certificate that was read and stored."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    with patch(PATCH_TRY_CONNECT, return_value=None) as try_connect:
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_HOST: MOCK_HOST, CONF_PORT: MOCK_PORT, CONF_PASSWORD: MOCK_PASSWORD},
+        )
+
+    assert result["type"] == "create_entry"
+    assert try_connect.call_args.args[4] == MOCK_FINGERPRINT
+
+
+async def test_user_flow_unreadable_certificate(
+    hass: HomeAssistant, mock_read_certificate
+) -> None:
+    """Without a certificate there is nothing to trust, so no login is tried."""
+    mock_read_certificate.return_value = None
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN, context={"source": SOURCE_USER}
+    )
+    with patch(PATCH_TRY_CONNECT, return_value=None) as try_connect:
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_HOST: MOCK_HOST, CONF_PORT: MOCK_PORT, CONF_PASSWORD: MOCK_PASSWORD},
+        )
+
+    assert result["type"] == "form"
+    assert result["errors"] == {"base": "cannot_connect"}
+    try_connect.assert_not_called()
+
+
+async def test_zeroconf_flow_stores_fingerprint(
+    hass: HomeAssistant, mock_setup_entry
+) -> None:
+    """A discovered gateway is pinned to its certificate as well."""
+    result = await hass.config_entries.flow.async_init(
+        DOMAIN,
+        context={"source": SOURCE_ZEROCONF},
+        data=_make_zeroconf_info(),
+    )
+    with patch(PATCH_TRY_CONNECT, return_value=None) as try_connect:
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_HOST: MOCK_HOST, CONF_PORT: MOCK_PORT, CONF_PASSWORD: MOCK_PASSWORD},
+        )
+
+    assert result["type"] == "create_entry"
+    assert result["data"][CONF_FINGERPRINT] == MOCK_FINGERPRINT
+    assert try_connect.call_args.args[4] == MOCK_FINGERPRINT
+
+
+async def test_reconfigure_trusts_the_new_certificate(
+    hass: HomeAssistant, mock_setup_entry
+) -> None:
+    """Reconfiguring pins the certificate the gateway presents now."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=MOCK_HOST,
+        data={
+            CONF_HOST: MOCK_HOST,
+            CONF_PORT: MOCK_PORT,
+            CONF_PASSWORD: MOCK_PASSWORD,
+            CONF_FINGERPRINT: "BB" * 32,
+        },
+    )
+    entry.add_to_hass(hass)
+
+    result = await entry.start_reconfigure_flow(hass)
+    with patch(PATCH_TRY_CONNECT, return_value=None):
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {CONF_HOST: MOCK_HOST, CONF_PORT: MOCK_PORT, CONF_PASSWORD: MOCK_PASSWORD},
+        )
+
+    assert result["type"] == "abort"
+    assert result["reason"] == "reconfigure_successful"
+    assert entry.data[CONF_FINGERPRINT] == MOCK_FINGERPRINT
